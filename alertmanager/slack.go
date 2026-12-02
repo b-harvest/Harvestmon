@@ -758,17 +758,48 @@ func alertEventFromMessageBlocks(blockSet []slack.Block) string {
 	return rest
 }
 
+// internalInstance is the Instance that ErrorHook uses for alertmanager's own
+// error alerts. It is not an agent, so it has no routing labels to look up.
+const internalInstance InstanceName = "alertmanager"
+
+// errInternalInstance is returned by lookupRoutingLabels for internalInstance.
+var errInternalInstance = errors.New("internal alertmanager instance has no agent")
+
+// findAgentByInstance is the agent registry lookup used for PagerDuty routing
+// labels. It is a variable so tests can stub it without a database.
+var findAgentByInstance = func(instance string) (*repository.Agent, error) {
+	return alertManager.reader.FindAgentByInstance(instance)
+}
+
+// lookupRoutingLabels returns the chain and network labels of the agent for
+// instance. It does not log, so each caller can pick a log level: an Error log
+// fires ErrorHook, which itself sends an alert.
+func lookupRoutingLabels(instance string) (map[string]string, error) {
+	if InstanceName(instance) == internalInstance {
+		return nil, errInternalInstance
+	}
+	agent, err := findAgentByInstance(instance)
+	if err != nil {
+		return nil, err
+	}
+	return agentRoutingLabels(agent), nil
+}
+
 // pdRoutingLabels returns the agent labels PagerDuty routes on (chain, network)
 // for instance. Slack button callbacks only know instance and alertEvent, so the
 // labels are read from the agent registry. On failure it logs and returns nil:
 // the event is still sent, without chain, and lands on the catch-all Service.
+// ErrorHook alerts (internalInstance) are skipped quietly.
 func pdRoutingLabels(instance string) map[string]string {
-	agent, err := alertManager.reader.FindAgentByInstance(instance)
+	labels, err := lookupRoutingLabels(instance)
+	if errors.Is(err, errInternalInstance) {
+		alertManager.logger.Debugf("skipping PagerDuty routing label lookup for internal instance %s", instance)
+		return nil
+	}
 	if err != nil {
 		alertManager.logger.Errorf("failed to find agent %s for PagerDuty routing labels, sending without chain: %v", instance, err)
 		return nil
 	}
-	labels := agentRoutingLabels(agent)
 	if labels["chain"] == "" {
 		alertManager.logger.Errorf("agent %s has no chain label, sending PagerDuty event without chain", instance)
 	}

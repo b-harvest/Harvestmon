@@ -178,7 +178,7 @@ func (hook *ErrorHook) Fire(entry *log.Entry) error {
 		}
 
 		_, err = alarmer.notify(&AlertMessage{
-			Instance:   "alertmanager",
+			Instance:   internalInstance,
 			Target:     "",
 			StartsAt:   time.Now().String(),
 			Summary:    string(line),
