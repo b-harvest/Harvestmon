@@ -421,6 +421,10 @@ func (am *AlertManager) alert(a AlertMessage) {
 		}
 	}
 
+	// Rules such as absent() or sum by (instance) drop chain/network, which
+	// PagerDuty routes on; restore them from the agent registry.
+	am.fillRoutingLabels(&a)
+
 	// Send notifications to alarmers
 	am.notifyAlerts(&a)
 
@@ -439,6 +443,40 @@ func (am *AlertManager) alert(a AlertMessage) {
 
 	// If alert is firing, mark as active
 	rec.activeAlert[a.AlertEvent] = time.Now()
+}
+
+// fillRoutingLabels fills a missing chain label (and network, if also missing)
+// from the agent registry, so PagerDuty Event Orchestration can route the alert
+// to its chain's Service. It looks up at most once and never overwrites a label
+// the alert already has. Only PagerDuty reads msg.Labels, so Slack output is
+// unchanged. On failure the alert goes out without chain (catch-all Service).
+//
+// Failures are logged at Warning, not Error: an Error log fires ErrorHook, which
+// would send its own chain-less alert on every SNS delivery.
+func (am *AlertManager) fillRoutingLabels(msg *AlertMessage) {
+	if msg.Labels["chain"] != "" {
+		return
+	}
+	labels, err := lookupRoutingLabels(string(msg.Instance))
+	if errors.Is(err, errInternalInstance) {
+		am.logger.Debugf("skipping routing label lookup for internal instance %s", msg.Instance)
+		return
+	}
+	if err != nil {
+		am.logger.Warningf("alert %s/%s has no chain label and agent lookup failed, PagerDuty event goes to catch-all: %v", msg.Instance, msg.AlertEvent, err)
+		return
+	}
+	if labels["chain"] == "" {
+		am.logger.Warningf("alert %s/%s has no chain label and agent has none either, PagerDuty event goes to catch-all", msg.Instance, msg.AlertEvent)
+	}
+	if msg.Labels == nil {
+		msg.Labels = make(map[string]string)
+	}
+	for k, v := range labels {
+		if v != "" && msg.Labels[k] == "" {
+			msg.Labels[k] = v
+		}
+	}
 }
 
 // notifyAlerts sends the alert to the relevant alarmers in parallel.
